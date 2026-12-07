@@ -442,7 +442,7 @@ By default sessions are stored in encrypted cookies (stateless). Backchannel Log
 ```typescript
 import { auth0, KVSessionStore } from '@auth0/auth0-hono'
 
-// `AUTH0_SESSIONS` is a KV namespace binding declared in wrangler.toml
+// `AUTH0_SESSIONS` is a Workers KV namespace binding
 app.use('*', (c, next) =>
   auth0({
     session: {
@@ -453,12 +453,22 @@ app.use('*', (c, next) =>
 )
 ```
 
-**wrangler.toml:**
+Create a KV namespace with the [Cloudflare CLI (`cf`)](https://developers.cloudflare.com/cf/) (`cf kv namespaces create --title AUTH0_SESSIONS`) and bind it in [`cloudflare.config.ts`](https://developers.cloudflare.com/cf/projects/cloudflare-config/):
 
-```toml
-[[kv_namespaces]]
-binding = "AUTH0_SESSIONS"
-id = "<your-kv-namespace-id>"
+```typescript
+import { bindings, defineConfig } from 'cf/config'
+import * as entrypoint from './src/index.ts' with { type: 'cf-worker' }
+
+export default defineConfig({
+  worker: {
+    name: 'my-hono-app',
+    entrypoint,
+    compatibilityDate: '2026-11-01',
+    env: {
+      AUTH0_SESSIONS: bindings.kv({ id: '<your-kv-namespace-id>' }),
+    },
+  },
+})
 ```
 
 The store keys sessions by identifier and maintains lookup indexes so BCLO logout tokens can be resolved: a `sid` maps to a single session, while a `sub` maps to **all** of that subject's sessions (one index entry per session), so a `sub`-only logout token terminates every session for the user, per RFC 9700 §2.4. All entries carry a TTL derived from `absoluteDuration` (clamped to the Workers KV 60-second minimum), so stale entries are cleaned up automatically even if an explicit delete is missed. Inactivity/absolute expiry itself is enforced by the SDK at the encrypted session-cookie layer, not by this store. You can override the durations:
@@ -575,14 +585,115 @@ For detailed API documentation, see [DESIGN.md](./forge/design/DESIGN.md) (techn
 
 ### Environment variables not read on Cloudflare Workers?
 
-Ensure you're using environment variables correctly in your `wrangler.toml`:
+Declare non-secret variables with `bindings.text()` and secrets with `bindings.secret()` in `cloudflare.config.ts` (requires `"type": "module"` in `package.json`):
 
-```toml
-[env.production]
-vars = { AUTH0_DOMAIN = "tenant.auth0.com", AUTH0_CLIENT_ID = "abc123" }
+```typescript
+import { bindings, defineConfig } from 'cf/config'
+import * as entrypoint from './src/index.ts' with { type: 'cf-worker' }
+
+export default defineConfig({
+  worker: {
+    name: 'my-hono-app',
+    entrypoint,
+    compatibilityDate: '2026-11-01',
+    env: {
+      AUTH0_DOMAIN: bindings.text('tenant.auth0.com'),
+      AUTH0_CLIENT_ID: bindings.text('abc123'),
+      APP_BASE_URL: bindings.text('https://myapp.com'),
+      AUTH0_CLIENT_SECRET: bindings.secret(),
+      AUTH0_SESSION_ENCRYPTION_KEY: bindings.secret(),
+    },
+  },
+})
 ```
 
-The SDK uses Hono's `env(c)` adapter, which correctly reads CF Workers bindings.
+For local development with `cf dev`, store secret values in `.env` or `.dev.vars` (gitignored). When deploying, upload secrets alongside your build with `cf deploy --secrets-file .env` (or update individual secrets with `cf workers secrets update <NAME>`).
+
+The SDK uses Hono's `env(c)` adapter, which correctly reads Cloudflare Workers bindings.
+
+### HonoX on Cloudflare Workers
+
+When deploying a [HonoX](https://honox.dev) project to [Cloudflare Workers](https://developers.cloudflare.com/workers/framework-guides/web-apps/more-web-frameworks/hono/), register the auth middleware in `app/routes/_middleware.ts`, not `app/server.ts`, using HonoX's `createRoute` wrapper.
+
+Because the SDK reads environment bindings through Hono's `env(c)` adapter automatically, `createRoute(auth0())` works out of the box. When you need to pass explicit options or bindings (such as `KVSessionStore`) from `c.env`, wrap `auth0()` with `OIDCEnv<Env>`:
+
+```typescript
+// app/routes/_middleware.ts
+import { createRoute } from 'honox/factory'
+import type { Context, Next } from 'hono'
+import { auth0 } from '@auth0/auth0-hono'
+import type { OIDCEnv } from '@auth0/auth0-hono'
+
+export const myAuth = (c: Context<OIDCEnv<Env>>, next: Next) => {
+  const middleware = auth0({
+    domain: c.env.AUTH0_DOMAIN,
+    clientID: c.env.AUTH0_CLIENT_ID,
+    clientSecret: c.env.AUTH0_CLIENT_SECRET,
+    session: { secret: c.env.AUTH0_SESSION_ENCRYPTION_KEY },
+    baseURL: c.env.APP_BASE_URL,
+  })
+  return middleware(c, next)
+}
+
+export default createRoute(myAuth)
+```
+
+To run and deploy with the [`cf` CLI](https://developers.cloudflare.com/cf/) and [`@cloudflare/vite-plugin`](https://developers.cloudflare.com/workers/vite-plugin/):
+
+1. Start a new Workers project with `cf init my-app` (which automatically scaffolds `cloudflare.config.ts`, `@cloudflare/vite-plugin`, and scripts), or in an existing HonoX project (Vite 7+, `"type": "module"` in `package.json`), install `cf` and `@cloudflare/vite-plugin`:
+
+   ```bash
+   npm install --global cf
+   npm install --save-dev cf @cloudflare/vite-plugin
+   ```
+
+2. Add the Cloudflare plugin to `vite.config.ts`, excluding HonoX's built-in Node dev server so `@cloudflare/vite-plugin` runs your app directly in the Workers runtime:
+
+   ```typescript
+   // vite.config.ts
+   import { cloudflare } from '@cloudflare/vite-plugin'
+   import honox from 'honox/vite'
+   import { defineConfig } from 'vite'
+
+   export default defineConfig({
+     plugins: [
+       cloudflare(),
+       honox({ devServer: { exclude: [/.*/] } }),
+     ],
+     environments: {
+       ssr: {
+         optimizeDeps: {
+           entries: ['app/routes/**/*.{ts,tsx}'],
+         },
+       },
+     },
+   })
+   ```
+
+3. Point `cloudflare.config.ts` at `app/server.ts` and declare your Auth0 bindings (include `cloudflare.config.ts` and `.cloudflare/types` in `tsconfig.json` with `"allowImportingTsExtensions": true` for generated `Env` types):
+
+   ```typescript
+   // cloudflare.config.ts
+   import { bindings, defineConfig } from 'cf/config'
+   import * as entrypoint from './app/server.ts' with { type: 'cf-worker' }
+
+   export default defineConfig({
+     worker: {
+       name: 'my-honox-app',
+       entrypoint,
+       compatibilityDate: '2026-11-01',
+       env: {
+         AUTH0_DOMAIN: bindings.text('tenant.auth0.com'),
+         AUTH0_CLIENT_ID: bindings.text('abc123'),
+         APP_BASE_URL: bindings.text('https://myapp.com'),
+         AUTH0_CLIENT_SECRET: bindings.secret(),
+         AUTH0_SESSION_ENCRYPTION_KEY: bindings.secret(),
+       },
+     },
+   })
+   ```
+
+4. Put local secret values in `.dev.vars` (or `.env`), develop locally with `cf dev`, and deploy with `cf deploy --secrets-file .dev.vars` (or connect your Git repository with [Workers Builds](https://developers.cloudflare.com/workers/ci-cd/builds/)).
 
 ### HonoX on Cloudflare Pages
 
@@ -603,7 +714,7 @@ type Env = {
   APP_BASE_URL: string
 }
 
-export const myAuth = (c: Context<OIDCEnv<{ Bindings: Env }>>, next: Next) => {
+export const myAuth = (c: Context<OIDCEnv<Env>>, next: Next) => {
   const a = auth0({
     domain: c.env.AUTH0_DOMAIN,
     clientID: c.env.AUTH0_CLIENT_ID,
@@ -620,8 +731,10 @@ export default createRoute(myAuth)
 Bind variables in `wrangler.toml`:
 
 ```toml
-env.pages
-vars = { AUTH0_DOMAIN = "...", AUTH0_CLIENT_ID = "...", APP_BASE_URL = "..." }
+[vars]
+AUTH0_DOMAIN = "..."
+AUTH0_CLIENT_ID = "..."
+APP_BASE_URL = "..."
 ```
 
 The SDK uses Hono's `env(c)` adapter internally, so no `process.env` is needed on the critical path—the concern above is solely for accessing your own config values from CF bindings.
