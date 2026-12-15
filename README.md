@@ -453,7 +453,7 @@ app.use('*', (c, next) =>
 )
 ```
 
-Create a KV namespace with the [Cloudflare CLI (`cf`)](https://developers.cloudflare.com/cf/) (`cf kv namespaces create --title AUTH0_SESSIONS`) and bind it in [`cloudflare.config.ts`](https://developers.cloudflare.com/cf/projects/cloudflare-config/):
+Create a KV namespace with the [Cloudflare CLI (`cf`)](https://developers.cloudflare.com/cf/) (sign in with `cf auth login`, then run `cf kv namespaces create --title AUTH0_SESSIONS`) and bind it in [`cloudflare.config.ts`](https://developers.cloudflare.com/cf/projects/cloudflare-config/):
 
 ```typescript
 import { bindings, defineConfig } from 'cf/config'
@@ -585,7 +585,7 @@ For detailed API documentation, see [DESIGN.md](./forge/design/DESIGN.md) (techn
 
 ### Environment variables not read on Cloudflare Workers?
 
-Declare non-secret variables with `bindings.text()` and secrets with `bindings.secret()` in `cloudflare.config.ts` (requires `"type": "module"` in `package.json`):
+Declare non-secret variables with `bindings.text()` and secrets with `bindings.secret()` in `cloudflare.config.ts` (set `"type": "module"` in `package.json`):
 
 ```typescript
 import { bindings, defineConfig } from 'cf/config'
@@ -607,7 +607,7 @@ export default defineConfig({
 })
 ```
 
-For local development with `cf dev`, store secret values in `.env` or `.dev.vars` (gitignored). When deploying, upload secrets alongside your build with `cf deploy --secrets-file .env` (or update individual secrets with `cf workers secrets update <NAME>`).
+For local development with `cf dev`, store secret values in `.env` or `.dev.vars` (gitignored). For the first deploy, put only the production secrets in a gitignored `.env.production` file and run `cf deploy --secrets-file .env.production`. To rotate one secret later, run `cf workers secrets update <NAME> --worker my-hono-app` and enter its value when prompted.
 
 The SDK uses Hono's `env(c)` adapter, which correctly reads Cloudflare Workers bindings.
 
@@ -640,11 +640,11 @@ export default createRoute(myAuth)
 
 To run and deploy with the [`cf` CLI](https://developers.cloudflare.com/cf/) and [`@cloudflare/vite-plugin`](https://developers.cloudflare.com/workers/vite-plugin/):
 
-1. Start a new Workers project with `cf init my-app` (which automatically scaffolds `cloudflare.config.ts`, `@cloudflare/vite-plugin`, and scripts), or in an existing HonoX project (Vite 7+, `"type": "module"` in `package.json`), install `cf` and `@cloudflare/vite-plugin`:
+1. In your HonoX project (Vite 7 or 8, `"type": "module"` in `package.json`), install `cf` and `@cloudflare/vite-plugin`. Unlike a plain Hono app, HonoX needs manual configuration:
 
    ```bash
-   npm install --global cf
-   npm install --save-dev cf @cloudflare/vite-plugin
+   npm install --global cf@latest
+   npm install --save-dev cf@latest @cloudflare/vite-plugin@latest
    ```
 
 2. Add the Cloudflare plugin to `vite.config.ts`, excluding HonoX's built-in Node dev server so `@cloudflare/vite-plugin` runs your app directly in the Workers runtime:
@@ -693,7 +693,7 @@ To run and deploy with the [`cf` CLI](https://developers.cloudflare.com/cf/) and
    })
    ```
 
-4. Put local secret values in `.dev.vars` (or `.env`), develop locally with `cf dev`, and deploy with `cf deploy --secrets-file .dev.vars` (or connect your Git repository with [Workers Builds](https://developers.cloudflare.com/workers/ci-cd/builds/)).
+4. Put local secret values in `.dev.vars` (or `.env`) and develop locally with `cf dev`. Sign in with `cf auth login` and deploy with `cf deploy --secrets-file .env.production` as above (or connect your Git repository with [Workers Builds](https://developers.cloudflare.com/workers/ci-cd/builds/)).
 
 ### HonoX on Cloudflare Pages
 
